@@ -1,5 +1,5 @@
 import os
-from math import gcd, isqrt
+from math import gcd, isqrt, lcm
 
 # Odd primes up to 997, grouped into 3 product chunks for fast C-level gcd pre-filtering.
 _P1 = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97)
@@ -24,6 +24,7 @@ _SMALL_LIMIT_SQ = 1009 * 1009
 
 
 def _is_prime(n: int) -> bool:
+    # Assumes all prime factors <= 997 have already been stripped from n.
     if n < _SMALL_LIMIT_SQ:
         return n > 1
     d = n - 1
@@ -52,11 +53,78 @@ def _is_prime(n: int) -> bool:
     return True
 
 
+_PM1_EXP = 0
+_PM1_FIRST = 0
+_PM1_GAPS: tuple[int, ...] = ()
+
+
+def _init_pm1() -> None:
+    global _PM1_EXP, _PM1_FIRST, _PM1_GAPS
+    _PM1_EXP = lcm(*range(2, 1025))
+    sieve = bytearray([1]) * 4097
+    sieve[0] = sieve[1] = 0
+    for i in range(2, 65):
+        if sieve[i]:
+            sieve[i * i :: i] = bytearray(len(sieve[i * i :: i]))
+    primes = [p for p in range(1025, 4097) if sieve[p]]
+    _PM1_FIRST = primes[0]
+    _PM1_GAPS = tuple(primes[i] - primes[i - 1] for i in range(1, len(primes)))
+
+
+def _pm1_probe(n: int) -> int:
+    if not _PM1_EXP:
+        _init_pm1()
+    _gcd = gcd
+    a = pow(2, _PM1_EXP, n)
+    g = _gcd(a - 1, n)
+    if 1 < g < n:
+        return g
+    if g != 1:
+        return 0
+    # Stage 2: primes in (1024, 4096] via prime-gap powers of a
+    a2 = (a * a) % n
+    gap_pows: dict[int, int] = {}
+    cur = pow(a, _PM1_FIRST, n)
+    q = cur - 1
+    batch_start_cur = cur
+    batch_start_idx = 0
+    gaps = _PM1_GAPS
+    ngaps = len(gaps)
+    for idx, d in enumerate(gaps):
+        step = gap_pows.get(d)
+        if step is None:
+            step = pow(a2, d >> 1, n)
+            gap_pows[d] = step
+        cur = (cur * step) % n
+        q = (q * (cur - 1)) % n
+        if (idx & 31) == 31 or idx == ngaps - 1:
+            g = _gcd(q, n)
+            if 1 < g < n:
+                return g
+            if g == n:
+                bc = batch_start_cur
+                if batch_start_idx == 0:
+                    bg = _gcd(bc - 1, n)
+                    if 1 < bg < n:
+                        return bg
+                for j in range(batch_start_idx, idx + 1):
+                    bc = (bc * gap_pows[gaps[j]]) % n
+                    bg = _gcd(bc - 1, n)
+                    if 1 < bg < n:
+                        return bg
+                return 0
+            q = 1
+            batch_start_cur = cur
+            batch_start_idx = idx + 1
+    return 0
+
+
 def _brent(n: int) -> int:
     if (n & 1) == 0:
         return 2
     c = 1
     _gcd = gcd
+    pm1_done = False
     while True:
         y = 2
         r = 1
@@ -64,7 +132,12 @@ def _brent(n: int) -> int:
         g = 1
         ys = 2
         x = 2
-        while g == 1:
+        while g == 1 and r <= 131072:
+            if not pm1_done and c == 1 and r == 2048 and n >= (1 << 43):
+                pm1_done = True
+                d = _pm1_probe(n)
+                if d:
+                    return d
             x = y
             for _ in range(r >> 4):
                 y = (y * y + c) % n; y = (y * y + c) % n
@@ -81,24 +154,13 @@ def _brent(n: int) -> int:
             while k < r and g == 1:
                 ys = y
                 lim = 128 if r - k > 128 else r - k
-                for _ in range(lim >> 4):
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                    y = (y * y + c) % n; q = (q * (x - y)) % n
-                for _ in range(lim & 15):
+                for _ in range(lim >> 2):
+                    y = (y * y + c) % n; d1 = x - y
+                    y = (y * y + c) % n; d2 = x - y
+                    y = (y * y + c) % n; d3 = x - y
+                    y = (y * y + c) % n; d4 = x - y
+                    q = (q * ((d1 * d2 * d3 * d4) % n)) % n
+                for _ in range(lim & 3):
                     y = (y * y + c) % n
                     q = (q * (x - y)) % n
                 g = _gcd(q, n)
@@ -110,7 +172,7 @@ def _brent(n: int) -> int:
                 g = _gcd(x - ys, n)
                 if g > 1:
                     break
-        if g != n:
+        if 1 < g < n:
             return g
         c += 1
 
@@ -179,29 +241,54 @@ def solve() -> None:
                 ans *= n + 1
             else:
                 factors: dict[int, int] = {}
-                stack = [n]
+                stack: list[tuple[int, int]] = [(n, 1)]
                 while stack:
-                    m = stack.pop()
+                    m, mult = stack.pop()
                     if m == 1:
                         continue
                     if is_prime(m):
-                        factors[m] = factors.get(m, 0) + 1
+                        factors[m] = factors.get(m, 0) + mult
                         continue
                     r = _isqrt(m)
                     if r * r == m:
-                        stack.append(r)
-                        stack.append(r)
+                        stack.append((r, mult << 1))
                         continue
+                    # Exact Hart one-line multipliers k = 1..16 with mod-16 QR filter
                     a = r + 1
                     b2 = a * a - m
-                    b = _isqrt(b2)
-                    if b * b == b2:
-                        stack.append(a - b)
-                        stack.append(a + b)
+                    if (0x0213 >> (b2 & 15)) & 1:
+                        b = _isqrt(b2)
+                        if b * b == b2:
+                            d = _gcd(a - b, m)
+                            if 1 < d < m:
+                                stack.append((d, mult))
+                                stack.append((m // d, mult))
+                                continue
+                    found = 0
+                    for hk in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+                        km = hk * m
+                        s = _isqrt(km)
+                        if s * s == km:
+                            d = _gcd(s, m)
+                            if 1 < d < m:
+                                found = d
+                                break
+                        a = s + 1
+                        b2 = a * a - km
+                        if (0x0213 >> (b2 & 15)) & 1:
+                            b = _isqrt(b2)
+                            if b * b == b2:
+                                d = _gcd(a - b, m)
+                                if 1 < d < m:
+                                    found = d
+                                    break
+                    if found:
+                        stack.append((found, mult))
+                        stack.append((m // found, mult))
                         continue
                     d = brent(m)
-                    stack.append(d)
-                    stack.append(m // d)
+                    stack.append((d, mult))
+                    stack.append((m // d, mult))
                 for p, e in factors.items():
                     if e == 1:
                         ans *= p + 1
